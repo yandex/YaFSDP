@@ -1,6 +1,7 @@
 import contextlib
 import logging
-from collections.abc import Generator
+from collections.abc import Callable, Generator
+from contextvars import ContextVar
 from enum import Enum, auto
 from typing import TYPE_CHECKING, Any, cast
 
@@ -26,6 +27,24 @@ if TYPE_CHECKING:
         pass
 
 logger = logging.getLogger("ya_fsdp")
+
+
+_host_buffer_factory: ContextVar[Callable[[torch.Tensor], torch.Tensor] | None] = (
+    ContextVar("host_buffer_factory", default=None)
+)
+
+
+@contextlib.contextmanager
+def use_host_buffer_factory(
+    factory: Callable[[torch.Tensor], torch.Tensor],
+) -> Generator[None, None, None]:
+    """Override allocation of new suspend buffers for this context. Existing buffers are reused."""
+    token = _host_buffer_factory.set(factory)
+    try:
+        yield
+    finally:
+        _host_buffer_factory.reset(token)
+
 
 _ModuleToHandleDict = dict[nn.Module, RemovableHandle]  # for state dict
 
@@ -571,8 +590,12 @@ class YaFSDPParamGroup:
                     else None
                 )
             else:
-                data = old_data.to(device)
-                grad = old_grad.to(device) if old_grad is not None else None
+                data = old_data.to(device, non_blocking=old_data.is_pinned())
+                grad = (
+                    old_grad.to(device, non_blocking=old_grad.is_pinned())
+                    if old_grad is not None
+                    else None
+                )
             self._padded_sharded_param_data[all_gather_dtype] = data
             self._padded_sharded_param_grad[all_gather_dtype] = grad
 
@@ -620,9 +643,14 @@ class YaFSDPParamGroup:
             or buffer.shape != tensor.shape
             or buffer.dtype != tensor.dtype
         ):
-            buffer = torch.empty_like(tensor, device="cpu")
+            factory = _host_buffer_factory.get()
+            buffer = (
+                factory(tensor)
+                if factory is not None
+                else torch.empty_like(tensor, device="cpu")
+            )
             buffers[all_gather_dtype] = buffer
-        buffer.copy_(tensor)
+        buffer.copy_(tensor, non_blocking=buffer.is_pinned())
         return buffer
 
     # Runtime #
