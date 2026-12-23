@@ -85,22 +85,14 @@ class YaFSDPParam:
         self,
         sharded_param_data: torch.Tensor,
         sharded_param_grad: torch.Tensor | None,
-        global_offset: int,
-        shard_numels: tuple[int, ...],
+        placement: RaggedShard,
     ) -> None:
         param = self.param
         param_data = self.param_data
         del self.param
         del self.param_data
         self.is_dtensor = isinstance(param, DTensor)
-        fsdp_placement = cast(
-            "Placement",
-            RaggedShard(
-                local_numel=sharded_param_data.numel(),
-                global_offset=global_offset,
-                shard_numels=shard_numels,
-            ),
-        )
+        fsdp_placement = cast("Placement", placement)
         if self.is_dtensor:
             self._tp_spec = cast("DTensor", param)._spec
             dp_mesh, tp_mesh = self.mesh_info.mesh, self._tp_spec.mesh
@@ -144,7 +136,13 @@ class YaFSDPParam:
             )
         self._orig_size = param_data.size()
 
-        self.sharded_numel = sharded_param_data.numel()
+        self.sharded_numel = placement.local_numel
+        if self.sharded_numel:
+            sharded_param_data.copy_(
+                param_data.view(-1).narrow(
+                    0, placement.global_offset, self.sharded_numel
+                )
+            )
         self._sharded_param_data = param_data.new_zeros(self.sharded_numel)
         if hasattr(self._sharded_param_data, "__tensor_flatten__"):
             inner_tensors = [

@@ -17,6 +17,7 @@ from ._api import MixedPrecisionPolicy
 from ._collectives import AllGatherResult, all_gather, reduce_scatter
 from ._common import FSDPMeshInfo, TrainingState, is_bw
 from ._param import ParamModuleInfo, ShardedState, YaFSDPParam
+from ._tensor import RaggedShard
 
 if TYPE_CHECKING:
     try:
@@ -276,7 +277,6 @@ class YaFSDPParamGroup:
         self._host_sharded_param_data: dict[torch.dtype | None, torch.Tensor] = {}
         self._host_sharded_param_grad: dict[torch.dtype | None, torch.Tensor] = {}
         self._sharded_param_numels: dict[torch.dtype | None, list[int]] = {}
-        sharded_data_global_offsets: dict[torch.dtype | None, list[int]] = {}
 
         for (
             all_gather_dtype,
@@ -318,132 +318,30 @@ class YaFSDPParamGroup:
                 else None
             )
 
-            padded_unsharded_param_data = torch.empty(
-                padded_unsharded_param_numel, dtype=self.orig_dtype, device=device
+            placements = _compute_shard_layout(
+                unsharded_param_numels,
+                padded_sharded_param_numel,
+                shard_world_size,
+                self.mesh_info.shard_mesh_rank,
             )
-            max_param_indices_dtype_value = torch.iinfo(
-                param_indices_dtype := torch.uint16
-            ).max
-            assert len(fsdp_params) < max_param_indices_dtype_value
-            max_element_indices_dtype_value = torch.iinfo(
-                element_indices_dtype := torch.int64
-            ).max
-            assert max(unsharded_param_numels) < max_element_indices_dtype_value
-            padded_unsharded_param_indices = torch.full_like(
-                padded_unsharded_param_data,
-                fill_value=max_param_indices_dtype_value,
-                dtype=param_indices_dtype,
+            local_numels = [placement.local_numel for placement in placements]
+            self._sharded_param_numels[all_gather_dtype] = local_numels
+            local_numel = sum(local_numels)
+            if local_numel < padded_sharded_param_numel:
+                padded_sharded_param_data[local_numel:].zero_()
+            grad_views = (
+                padded_sharded_param_grad[:local_numel].split(local_numels)
+                if padded_sharded_param_grad is not None
+                else (None,) * len(fsdp_params)
             )
-            padded_unsharded_param_element_indices = torch.full_like(
-                padded_unsharded_param_data,
-                fill_value=max_element_indices_dtype_value,
-                dtype=element_indices_dtype,
-            )
-            for param_index, (
-                fsdp_param,
-                unsharded_param_numel,
-                unsharded_param_data,
-                unsharded_param_indices,
-                unsharded_param_element_indices,
-            ) in enumerate(
-                zip(
-                    fsdp_params,
-                    unsharded_param_numels,
-                    padded_unsharded_param_data[: sum(unsharded_param_numels)].split(
-                        unsharded_param_numels
-                    ),
-                    padded_unsharded_param_indices[: sum(unsharded_param_numels)].split(
-                        unsharded_param_numels
-                    ),
-                    padded_unsharded_param_element_indices[
-                        : sum(unsharded_param_numels)
-                    ].split(unsharded_param_numels),
-                    strict=True,
-                )
-            ):
-                with torch.no_grad():
-                    unsharded_param_data.copy_(fsdp_param.param_data.view(-1))
-                unsharded_param_indices.copy_(param_index)
-                unsharded_param_element_indices.copy_(
-                    torch.arange(
-                        unsharded_param_numel,
-                        dtype=element_indices_dtype,
-                        device=device,
-                    )
-                )
-
-            shard_rank = self.mesh_info.shard_mesh_rank
-
-            padded_sharded_param_data.copy_(
-                torch.chunk(padded_unsharded_param_data, shard_world_size)[shard_rank]
-            )
-
-            per_rank_padded_sharded_param_indices = torch.chunk(
-                padded_unsharded_param_indices, shard_world_size
-            )
-            padded_sharded_param_indices = per_rank_padded_sharded_param_indices[
-                shard_rank
-            ]
-            per_rank_padded_sharded_param_element_indices = torch.chunk(
-                padded_unsharded_param_element_indices, shard_world_size
-            )
-            padded_sharded_param_element_indices = (
-                per_rank_padded_sharded_param_element_indices[shard_rank]
-            )
-
-            per_rank_sharded_param_numels = [
-                tuple(
-                    cast("int", padded_sharded_param_indices.eq(index).sum().item())
-                    for padded_sharded_param_indices in per_rank_padded_sharded_param_indices
-                )
-                for index, _ in enumerate(fsdp_params)
-            ]
-            self._sharded_param_numels[all_gather_dtype] = sharded_param_numels = [
-                cast("int", padded_sharded_param_indices.eq(index).sum().item())
-                for index, _ in enumerate(fsdp_params)
-            ]
-            sharded_data_global_offsets[all_gather_dtype] = [
-                (
-                    cast("int", element_indices.min().item())
-                    if (
-                        element_indices := padded_sharded_param_element_indices[
-                            padded_sharded_param_indices.eq(index)
-                        ]
-                    ).numel()
-                    > 0
-                    else self._unsharded_param_numels[all_gather_dtype][index]
-                )
-                for index in range(len(fsdp_params))
-            ]
-
-            for (
-                fsdp_param,
-                param_sharded_param_data,
-                param_sharded_param_grad,
-                global_offset,
-                shard_numels,
-            ) in zip(
+            for fsdp_param, data, grad, placement in zip(
                 fsdp_params,
-                padded_sharded_param_data[: sum(sharded_param_numels)].split(
-                    sharded_param_numels
-                ),
-                (
-                    padded_sharded_param_grad[: sum(sharded_param_numels)].split(
-                        sharded_param_numels
-                    )
-                    if padded_sharded_param_grad is not None
-                    else (None,) * len(sharded_param_numels)
-                ),
-                sharded_data_global_offsets[all_gather_dtype],
-                per_rank_sharded_param_numels,
+                padded_sharded_param_data[:local_numel].split(local_numels),
+                grad_views,
+                placements,
                 strict=True,
             ):
-                fsdp_param.init_sharded_param(
-                    param_sharded_param_data,
-                    param_sharded_param_grad,
-                    global_offset=global_offset,
-                    shard_numels=shard_numels,
-                )
+                fsdp_param.init_sharded_param(data, grad, placement)
 
     # Initialization #
     def _init_unsharded_params(self) -> None:
@@ -1143,6 +1041,26 @@ class YaFSDPParamGroup:
                 "For example, call module.to_empty(device) to materialize to device and "
                 "call module.reset_parameters() on each module to initialize values."
             )
+
+
+def _compute_shard_layout(
+    numels: list[int], shard_size: int, world_size: int, rank: int
+) -> list[RaggedShard]:
+    """Intersect each flattened parameter with the padded shards."""
+    placements = []
+    start = 0
+    for numel in numels:
+        end = start + numel
+        shard_numels = tuple(
+            max(0, min(end, (r + 1) * shard_size) - max(start, r * shard_size))
+            for r in range(world_size)
+        )
+        local_numel = shard_numels[rank]
+        # Empty shards use the end of the parameter on either side of it.
+        offset = max(0, rank * shard_size - start) if local_numel else numel
+        placements.append(RaggedShard(local_numel, offset, shard_numels))
+        start = end
+    return placements
 
 
 def _get_param_module_infos(
